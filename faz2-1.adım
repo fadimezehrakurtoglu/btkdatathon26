@@ -1,0 +1,323 @@
+# ============================================================
+# BTK DATATHON 2026 — GELİŞTİRİLMİŞ PIPELINE
+# Değişiklikler:
+#   1) mentor_feedback_text → akıllı NLP feature'ları
+#   2) Gereksiz TF-IDF sütunları yerine hedefli özellikler
+#   3) Daha güçlü LightGBM parametreleri
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import re
+from sklearn.model_selection import KFold
+from sklearn.metrics import mean_squared_error
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.decomposition import TruncatedSVD
+import lightgbm as lgb
+import os
+
+# ============================================================
+# 1. VERİ OKUMA
+# ============================================================
+klasor_yolu = '/content/drive/MyDrive/datathon'
+
+train_df = pd.read_csv(os.path.join(klasor_yolu, 'train.csv'))
+test_df  = pd.read_csv(os.path.join(klasor_yolu, 'test_x.csv'))
+
+print(f"Train: {train_df.shape} | Test: {test_df.shape}")
+
+# ============================================================
+# 2. NLP FEATURE MÜHENDİSLİĞİ — mentor_feedback_text
+# ============================================================
+# mentor_feedback_text hem train hem test'te var mı kontrol et
+TEXT_COL = 'mentor_feedback_text'
+
+# Boş değerleri doldur
+train_df[TEXT_COL] = train_df[TEXT_COL].fillna("no feedback")
+test_df[TEXT_COL]  = test_df[TEXT_COL].fillna("no feedback")
+
+all_texts = pd.concat([train_df[TEXT_COL], test_df[TEXT_COL]], axis=0).reset_index(drop=True)
+
+# ----- 2a. Manuel Sentiment Özellikleri (Hızlı ve Güçlü) -----
+POZITIF_KELIMELER = [
+    'excellent', 'outstanding', 'exceptional', 'strong', 'great', 'good',
+    'impressive', 'talented', 'promising', 'skilled', 'innovative', 'creative',
+    'leadership', 'motivated', 'dedicated', 'hardworking', 'proactive',
+    'confident', 'capable', 'successful', 'recommend', 'brilliant', 'fast',
+    'quick', 'eager', 'passion', 'enthusiasm', 'reliable', 'consistent'
+]
+
+NEGATIF_KELIMELER = [
+    'weak', 'poor', 'lack', 'lacking', 'limited', 'struggle', 'struggles',
+    'difficulty', 'difficulties', 'needs improvement', 'below average',
+    'inconsistent', 'unreliable', 'slow', 'average', 'mediocre', 'passive',
+    'unorganized', 'disorganized', 'unclear', 'confused', 'unfocused'
+]
+
+def nlp_features(text_series):
+    """Metinlerden sayısal özellikler çıkar"""
+    df_nlp = pd.DataFrame()
+    texts = text_series.str.lower()
+
+    # Temel metin istatistikleri
+    df_nlp['text_length']    = text_series.str.len()
+    df_nlp['word_count']     = text_series.str.split().str.len()
+    df_nlp['avg_word_len']   = df_nlp['text_length'] / (df_nlp['word_count'] + 1)
+    df_nlp['sentence_count'] = text_series.str.count(r'[.!?]') + 1
+
+    # Sentiment skorları
+    df_nlp['pos_word_count'] = texts.apply(
+        lambda t: sum(t.count(w) for w in POZITIF_KELIMELER)
+    )
+    df_nlp['neg_word_count'] = texts.apply(
+        lambda t: sum(t.count(w) for w in NEGATIF_KELIMELER)
+    )
+    df_nlp['sentiment_score'] = df_nlp['pos_word_count'] - df_nlp['neg_word_count']
+    df_nlp['sentiment_ratio'] = (df_nlp['pos_word_count'] + 1) / (df_nlp['neg_word_count'] + 1)
+
+    # Özel anahtar kelimeler
+    df_nlp['has_recommend']   = texts.str.contains('recommend').astype(int)
+    df_nlp['has_leadership']  = texts.str.contains('leader').astype(int)
+    df_nlp['has_technical']   = texts.str.contains('technical|coding|programming|development').astype(int)
+    df_nlp['has_internship']  = texts.str.contains('intern').astype(int)
+    df_nlp['has_project']     = texts.str.contains('project').astype(int)
+    df_nlp['has_potential']   = texts.str.contains('potential|future|growth').astype(int)
+    df_nlp['has_improve']     = texts.str.contains('improve|improvement|develop').astype(int)
+    df_nlp['has_weak_signal'] = texts.str.contains('however|but|although|despite|unfortunately').astype(int)
+
+    return df_nlp
+
+# Train ve test için NLP özellikleri
+train_nlp = nlp_features(train_df[TEXT_COL])
+test_nlp  = nlp_features(test_df[TEXT_COL])
+
+print(f"✅ Manuel NLP Feature Sayısı: {train_nlp.shape[1]}")
+
+# ----- 2b. TF-IDF + SVD (LSA) — 20 Boyuta İndir -----
+# 20.000 TF-IDF sütunu yerine 20 anlamlı bileşen çıkar
+N_COMPONENTS = 20
+
+tfidf = TfidfVectorizer(
+    max_features=5000,       # En sık geçen 5000 kelime
+    ngram_range=(1, 2),      # Tekli ve ikili kelime grupları
+    min_df=3,                # En az 3 belgede geçmeli
+    max_df=0.95,             # Çok yaygın kelimeleri atla
+    strip_accents='unicode',
+    sublinear_tf=True        # log(tf) kullan, daha dengeli
+)
+
+all_tfidf   = tfidf.fit_transform(all_texts)
+train_tfidf = all_tfidf[:len(train_df)]
+test_tfidf  = all_tfidf[len(train_df):]
+
+# SVD ile boyut indirgeme (LSA - Latent Semantic Analysis)
+svd = TruncatedSVD(n_components=N_COMPONENTS, random_state=42)
+svd.fit(all_tfidf)
+
+train_svd = svd.transform(train_tfidf)
+test_svd  = svd.transform(test_tfidf)
+
+svd_cols = [f'text_svd_{i}' for i in range(N_COMPONENTS)]
+train_svd_df = pd.DataFrame(train_svd, columns=svd_cols)
+test_svd_df  = pd.DataFrame(test_svd,  columns=svd_cols)
+
+print(f"✅ TF-IDF + SVD Feature Sayısı: {N_COMPONENTS}")
+print(f"   (SVD Açıklanan Varyans: {svd.explained_variance_ratio_.sum():.2%})")
+
+# ============================================================
+# 3. FEATURE MÜHENDİSLİĞİ — Sayısal Özellikler
+# ============================================================
+def sayisal_ozellikler(df):
+    df = df.copy()
+
+    # Teknik beceri ortalaması
+    teknik_skorlar = ['coding_score', 'problem_solving_score', 'data_structures_score',
+                      'sql_score', 'machine_learning_score', 'backend_score',
+                      'frontend_score', 'cloud_score', 'devops_score']
+    mevcut = [c for c in teknik_skorlar if c in df.columns]
+    if mevcut:
+        df['avg_technical_score'] = df[mevcut].mean(axis=1)
+        df['max_technical_score'] = df[mevcut].max(axis=1)
+        df['min_technical_score'] = df[mevcut].min(axis=1)
+        df['std_technical_score'] = df[mevcut].std(axis=1)
+
+    # Sosyal beceri ortalaması
+    sosyal_skorlar = ['communication_score', 'teamwork_score', 'leadership_score', 'presentation_score']
+    mevcut_s = [c for c in sosyal_skorlar if c in df.columns]
+    if mevcut_s:
+        df['avg_social_score'] = df[mevcut_s].mean(axis=1)
+
+    # Deneyim skoru
+    if 'internship_count' in df.columns and 'freelance_project_count' in df.columns:
+        df['total_experience'] = (
+            df.get('internship_count', 0) * 3 +
+            df.get('freelance_project_count', 0) * 2 +
+            df.get('hackathon_count', 0) +
+            df.get('real_client_project_count', 0) * 2
+        )
+
+    # GitHub aktivitesi
+    if 'github_repo_count' in df.columns and 'github_avg_stars' in df.columns:
+        df['github_score'] = df['github_repo_count'] * np.log1p(df['github_avg_stars'])
+
+    # Kariyer hazırlık oranı (başvuru / mülakat)
+    if 'applications_sent' in df.columns and 'interviews_attended' in df.columns:
+        df['interview_rate'] = df['interviews_attended'] / (df['applications_sent'] + 1)
+
+    # Genel başarı endeksi
+    for col in ['cgpa', 'portfolio_score', 'cv_quality_score']:
+        if col not in df.columns:
+            df[col] = 0
+
+    df['genel_basari_endeksi'] = (
+        df.get('cgpa', 0) * 10 +
+        df.get('portfolio_score', 0) +
+        df.get('cv_quality_score', 0)
+    ) / 3
+
+    return df
+
+train_df = sayisal_ozellikler(train_df)
+test_df  = sayisal_ozellikler(test_df)
+
+print("✅ Sayısal feature mühendisliği tamamlandı")
+
+# ============================================================
+# 4. VERİ BİRLEŞTİRME
+# ============================================================
+# Gereksiz sütunları çıkar
+CIKAR = ['career_success_score', 'student_id', 'id', 'ID', 'Student_ID',
+         'mentor_feedback_text', 'mentor_feedback_clean']
+
+X = train_df.drop(columns=[c for c in CIKAR if c in train_df.columns])
+y = train_df['career_success_score']
+X_test = test_df.drop(columns=[c for c in CIKAR if c in test_df.columns])
+
+# Index sıfırla (concat için)
+X       = X.reset_index(drop=True)
+X_test  = X_test.reset_index(drop=True)
+train_nlp  = train_nlp.reset_index(drop=True)
+test_nlp   = test_nlp.reset_index(drop=True)
+train_svd_df = train_svd_df.reset_index(drop=True)
+test_svd_df  = test_svd_df.reset_index(drop=True)
+
+# Hepsini birleştir
+X      = pd.concat([X, train_nlp, train_svd_df], axis=1)
+X_test = pd.concat([X_test, test_nlp, test_svd_df], axis=1)
+
+# Sütun isimlerini LightGBM uyumlu hale getir
+def temiz_isim(df):
+    df.columns = [re.sub(r'[^A-Za-z0-9_]', '_', c) for c in df.columns]
+    # Duplicate sütun isimlerini düzelt
+    cols = pd.Series(df.columns)
+    for dup in cols[cols.duplicated()].unique():
+        idx = cols[cols == dup].index.tolist()
+        for i, ix in enumerate(idx):
+            cols[ix] = f"{dup}_{i}"
+    df.columns = cols
+    return df
+
+X      = temiz_isim(X)
+X_test = temiz_isim(X_test)
+
+# Test'te eksik sütunları sıfırla ekle
+for col in X.columns:
+    if col not in X_test.columns:
+        X_test[col] = 0
+
+X_test = X_test[X.columns]  # Sütun sırasını eşitle
+
+print(f"\n📊 Final Feature Boyutu — Train: {X.shape} | Test: {X_test.shape}")
+
+# ============================================================
+# 5. 5-FOLD CROSS VALIDATION + LightGBM
+# ============================================================
+LGBM_PARAMS = {
+    "objective"        : "regression",
+    "metric"           : "rmse",
+    "n_estimators"     : 3000,
+    "learning_rate"    : 0.02,
+    "num_leaves"       : 63,
+    "max_depth"        : -1,
+    "min_child_samples": 20,
+    "subsample"        : 0.8,
+    "colsample_bytree" : 0.7,
+    "reg_alpha"        : 0.1,
+    "reg_lambda"       : 1.0,
+    "random_state"     : 42,
+    "n_jobs"           : -1,
+    "verbose"          : -1,
+}
+
+N_FOLDS  = 5
+SEED     = 42
+
+kf = KFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+
+oof_tahminler  = np.zeros(len(X))
+test_tahminler = np.zeros(len(X_test))
+fold_mse_listesi = []
+
+print("=" * 65)
+print(f"  LightGBM — {N_FOLDS}-Fold CV  |  NLP + Mühendislik Özellikleri")
+print("=" * 65)
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X, y), start=1):
+    X_tr, X_val = X.iloc[train_idx], X.iloc[val_idx]
+    y_tr, y_val = y.iloc[train_idx], y.iloc[val_idx]
+
+    model = lgb.LGBMRegressor(**LGBM_PARAMS)
+    model.fit(
+        X_tr, y_tr,
+        eval_set  = [(X_val, y_val)],
+        callbacks = [
+            lgb.early_stopping(100, verbose=False),
+            lgb.log_evaluation(period=-1),
+        ],
+    )
+
+    val_pred = model.predict(X_val, num_iteration=model.best_iteration_)
+    oof_tahminler[val_idx] = val_pred
+    test_tahminler += model.predict(X_test, num_iteration=model.best_iteration_) / N_FOLDS
+
+    fold_mse = mean_squared_error(y_val, val_pred)
+    fold_mse_listesi.append(fold_mse)
+
+    print(f"  Fold {fold}  |  Best iter: {model.best_iteration_:4d}"
+          f"  |  Val MSE: {fold_mse:.4f}  |  Val RMSE: {np.sqrt(fold_mse):.4f}")
+
+oof_mse  = mean_squared_error(y, oof_tahminler)
+oof_rmse = np.sqrt(oof_mse)
+
+print("\n" + "=" * 65)
+print("  SONUÇLAR")
+print("=" * 65)
+print(f"  Ortalama MSE  : {np.mean(fold_mse_listesi):.4f} ± {np.std(fold_mse_listesi):.4f}")
+print(f"  OOF MSE       : {oof_mse:.4f}")
+print(f"  OOF RMSE      : {oof_rmse:.4f}   ← Ana metrik")
+print("=" * 65)
+
+# Feature importance (ilk 15)
+importance_df = pd.DataFrame({
+    'feature': X.columns,
+    'importance': model.feature_importances_
+}).sort_values('importance', ascending=False).head(15)
+print("\n🔍 En Önemli 15 Feature:")
+print(importance_df.to_string(index=False))
+
+# ============================================================
+# 6. SUBMISSION DOSYASI
+# ============================================================
+orijinal_test = pd.read_csv(os.path.join(klasor_yolu, 'test_x.csv'))
+id_col = orijinal_test.columns[0]
+
+submission = pd.DataFrame({
+    id_col               : orijinal_test[id_col],
+    'career_success_score': test_tahminler
+})
+
+submission.to_csv('submission.csv', index=False)
+submission.to_csv(os.path.join(klasor_yolu, 'final_submission_v2.csv'), index=False)
+
+print(f"\n✅ Submission kaydedildi! Boyut: {submission.shape}")
+print(submission.head())
